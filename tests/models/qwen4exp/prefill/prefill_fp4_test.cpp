@@ -438,6 +438,68 @@ int run_fp4_group(F4& f, F4Run& r, Bufs& b, const Layer& L, const float* x_dev, 
     return runs;
 }
 
+// FP16 token input (quantize_tokens_f16) through the group path must match FP32 token input on the same FP16 values.
+bool tokens_f16_equivalence(const Layer& L, const std::vector<float>& x, const int32_t* src_dev,
+                            const std::vector<const uint8_t*>& blob, cudaStream_t s) {
+    const int64_t rows = (int64_t) L.T * K;
+    const size_t n = L.order.size();
+    std::vector<uint16_t> x16(x.size());
+    std::vector<float> x16_f32(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+        x16[i] = ggml_fp32_to_fp16(x[i]);
+        x16_f32[i] = ggml_fp16_to_fp32(x16[i]);
+    }
+    Dev x16_dev(x16.size() * 2), x16f_dev(x16_f32.size() * 4);
+    ck(cudaMemcpyAsync(x16_dev.p, x16.data(), x16_dev.bytes, cudaMemcpyHostToDevice, s), "x16");
+    ck(cudaMemcpyAsync(x16f_dev.p, x16_f32.data(), x16f_dev.bytes, cudaMemcpyHostToDevice, s), "x16f");
+    Bufs b(rows, L.bh.size());
+    F4 f(rows, n);
+    F4Run r(rows);
+    ck(cudaMemcpyAsync(b.bounds.p, L.bh.data(), L.bh.size() * 4, cudaMemcpyHostToDevice, s), "bounds");
+    auto run_groups = [&]() {
+        for (size_t j0 = 0; j0 < n; j0 += GROUP) {
+            const int ngx = (int) std::min<size_t>(GROUP, n - j0);
+            fp4::Group g;
+            g.n_embd = N; g.ff = FF; g.n = ngx;
+            for (int q = 0; q < ngx; ++q) g.blob[q] = blob[(size_t) L.order[j0 + (size_t) q]];
+            g.bounds_host = L.bh.data() + j0;
+            g.bounds_dev = b.bounds.as<int32_t>() + j0;
+            g.ids = src_dev; g.a4x = f.a4x.p; g.gsx = f.gsx.as<float>(); g.tokens = L.T;
+            g.down_off = DOWN_OFF; g.tail_off = TAIL_OFF;
+            g.h = r.h.as<float>(); g.dm = b.dm.as<float>();
+            g.a4h = r.a4h.p; g.gsh = r.gsh.as<float>(); g.toh = r.th.as<int32_t>(); g.rel = g.toh + (GROUP + 1);
+            fp4::run_group(g, 1 << 20, s);
+        }
+    };
+    ck(cudaMemsetAsync(b.dm.p, 0xff, (size_t) rows * N * 4, s), "clr ref");
+    fp4::quantize_tokens(x16f_dev.as<float>(), L.T, N, N, f.a4x.p, f.gsx.as<float>(), s);
+    run_groups();
+    ck(cudaStreamSynchronize(s), "sync f32 ref");
+    const std::vector<float> ref = download(b.dm, (size_t) rows * N);
+
+    ck(cudaMemsetAsync(f.gsx.p, 0, (size_t) L.T * 4, s), "zero gsx");
+    ck(cudaMemsetAsync(b.dm.p, 0xff, (size_t) rows * N * 4, s), "clr f16");
+    fp4::quantize_tokens_f16(x16_dev.as<uint16_t>(), L.T, N, N, f.a4x.p, f.gsx.as<float>(), s);
+    run_groups();
+    ck(cudaStreamSynchronize(s), "sync f16");
+    const std::vector<float> got = download(b.dm, (size_t) rows * N);
+
+    double e2 = 0, r2 = 0;
+    bool finite = true;
+    for (size_t i = 0; i < got.size(); ++i) {
+        finite &= std::isfinite(got[i]);
+        const double d = (double) got[i] - (double) ref[i];
+        e2 += d * d;
+        r2 += (double) ref[i] * (double) ref[i];
+    }
+    const double rel_err = r2 > 0 ? std::sqrt(e2 / r2) : 1e30;
+    const bool bitwise = std::memcmp(got.data(), ref.data(), got.size() * 4) == 0;
+    const bool ok = finite && r2 > 0 && rel_err <= 1e-5;
+    std::printf("  quantize_tokens_f16 vs quantize_tokens: rel rms %.3e, bitwise %s, finite %s -> %s\n",
+                rel_err, bitwise ? "yes" : "no", finite ? "yes" : "NO", ok ? "ok" : "FAIL");
+    return ok;
+}
+
 // Every split of a group into runs must give the absolute-row sequence's output bit for bit.
 bool split_equivalence(const char* name, const Layer& L, const float* x_dev, const std::vector<const uint8_t*>& blob,
                        cudaStream_t s) {
@@ -818,7 +880,8 @@ int parity(cudaStream_t s) {
     bool split_ok = split_equivalence("routing A (2 hot experts)", L, x_dev.as<float>(), blob, s);
     split_ok &= split_equivalence("routing B (5 hot experts)", Lb, x_dev.as<float>(), blob, s);
     const bool edge_ok = edge_activations(host, blob, s);
-    const bool ok = split_ok && edge_ok && fe.rms <= 0.2 && fm.rms <= 0.2 && grms <= 1e-5 && gworst <= 1e-4 && es.rms <= 2e-4 && es.worst <= 1e-2 && ed.rms <= 2.5e-2 &&
+    const bool f16_tok_ok = tokens_f16_equivalence(L, x, src_dev.as<int32_t>(), blob, s);
+    const bool ok = split_ok && edge_ok && f16_tok_ok && fe.rms <= 0.2 && fm.rms <= 0.2 && grms <= 1e-5 && gworst <= 1e-4 && es.rms <= 2e-4 && es.worst <= 1e-2 && ed.rms <= 2.5e-2 &&
                     ef.rms <= 2e-2 && same_gather && zero_ok &&
                     f4gu <= 1e-5 && f4dn.rms <= 1e-4 && indep && planes_ok && fused_same && hrms <= 1e-5;
     std::printf("parity: %s\n", ok ? "PASS" : "FAIL");
