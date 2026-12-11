@@ -685,7 +685,7 @@ template <bool SWIGLU, bool ADD, bool BF = false> void launch(Params p, const vo
     ck(cudaGetLastError(), "product");
 }
 
-#elif BASALT_CUDA_CC >= 89
+#elif BASALT_CUDA_CC >= 86
 
 struct AdaParams {
     const uint8_t* w0;
@@ -702,10 +702,26 @@ struct AdaParams {
 
 __device__ __forceinline__ uint32_t ada_su(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ uint32_t ada_ue4m3_f16x2(uint32_t sb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     uint32_t d;
     asm("{ .reg .b32 r, z; .reg .b16 t; prmt.b32 r, %1, 0, 0x4400; cvt.u16.u32 t, r; cvt.rn.f16x2.e4m3x2 %0, t;"
         " and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "=r"(d) : "r"(sb));
     return d;
+#else
+    const uint32_t a = sb & 0x7Fu;
+    uint32_t h = 0u;
+    if (a != 0u && a != 0x7Fu) {
+        const uint32_t e = a >> 3;
+        const uint32_t m = a & 7u;
+        if (e == 0u) {
+            const uint32_t p = 31u - __clz(m);
+            h = ((6u + p) << 10) | (((m << (3u - p)) & 7u) << 7);
+        } else {
+            h = ((e + 8u) << 10) | (m << 7);
+        }
+    }
+    return h | (h << 16);
+#endif
 }
 __device__ __forceinline__ void ada_decode_16_f16(uint2 codes, uint8_t sb, uint4& out0, uint4& out1) {
     static constexpr uint16_t kE2M1[16] = {
@@ -963,12 +979,12 @@ void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const
     p.ld = ld;
     if (add) launch<false, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
     else launch<false, false>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
-#elif BASALT_CUDA_CC >= 89
+#elif BASALT_CUDA_CC >= 86
     if (add) launch_ada<false, true>(w, nullptr, w_scale, nullptr, rows, K, act, gs, tokens, dst, ld, nullptr, (cudaStream_t) stream);
     else launch_ada<false, false>(w, nullptr, w_scale, nullptr, rows, K, act, gs, tokens, dst, ld, nullptr, (cudaStream_t) stream);
 #else
     (void) w; (void) w_scale; (void) rows; (void) K; (void) act; (void) gs; (void) tokens; (void) dst; (void) ld; (void) add; (void) stream;
-    basalt::log::error("basalt", "fp4 dense requires sm_89+"); std::exit(1);
+    basalt::log::error("basalt", "fp4 dense requires sm_86+"); std::exit(1);
 #endif
 }
 
@@ -982,11 +998,11 @@ void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, 
     p.dst = reinterpret_cast<float*>(dst);
     p.ld = ld;
     launch<false, false, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
-#elif BASALT_CUDA_CC >= 89
+#elif BASALT_CUDA_CC >= 86
     launch_ada<false, false, true>(w, nullptr, w_scale, nullptr, rows, K, act, gs, tokens, dst, ld, nullptr, (cudaStream_t) stream);
 #else
     (void) w; (void) w_scale; (void) rows; (void) K; (void) act; (void) gs; (void) tokens; (void) dst; (void) ld; (void) stream;
-    basalt::log::error("basalt", "fp4 dense requires sm_89+"); std::exit(1);
+    basalt::log::error("basalt", "fp4 dense requires sm_86+"); std::exit(1);
 #endif
 }
 
@@ -1000,11 +1016,11 @@ void product_add_bf16(const void* w, const float* w_scale, int64_t rows, int64_t
     p.dst = reinterpret_cast<float*>(dst);
     p.ld = ld;
     launch<false, true, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
-#elif BASALT_CUDA_CC >= 89
+#elif BASALT_CUDA_CC >= 86
     launch_ada<false, true, true>(w, nullptr, w_scale, nullptr, rows, K, act, gs, tokens, dst, ld, nullptr, (cudaStream_t) stream);
 #else
     (void) w; (void) w_scale; (void) rows; (void) K; (void) act; (void) gs; (void) tokens; (void) dst; (void) ld; (void) stream;
-    basalt::log::error("basalt", "fp4 dense requires sm_89+"); std::exit(1);
+    basalt::log::error("basalt", "fp4 dense requires sm_86+"); std::exit(1);
 #endif
 }
 
@@ -1039,11 +1055,11 @@ void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const flo
     p.hdst = reinterpret_cast<__nv_bfloat16*>(dst);
     p.ld = ld;
     launch<true, false>(p, w_gate, w_up, rows, K, act, tokens, (cudaStream_t) stream);
-#elif BASALT_CUDA_CC >= 89
+#elif BASALT_CUDA_CC >= 86
     launch_ada<true, false>(w_gate, w_up, s_gate, s_up, rows, K, act, gs, tokens, dst, ld, amax, (cudaStream_t) stream);
 #else
     (void) w_gate; (void) w_up; (void) s_gate; (void) s_up; (void) rows; (void) K; (void) act; (void) gs; (void) tokens; (void) dst; (void) ld; (void) stream; (void) amax;
-    basalt::log::error("basalt", "fp4 dense requires sm_89+"); std::exit(1);
+    basalt::log::error("basalt", "fp4 dense requires sm_86+"); std::exit(1);
 #endif
 }
 
