@@ -110,6 +110,9 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/platform.cmake)
 
 # BASALT_MODELS: which models this build contains (required).
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/models.cmake)
+if(BASALT_CUDA_CC EQUAL 86 AND NOT BASALT_MODELS STREQUAL "qwen4exp")
+  message(FATAL_ERROR "Standalone sm_86 (Ampere) is experimental and currently supports -DBASALT_MODELS=qwen4exp only (got '${BASALT_MODELS}'); for mixed-arch peer tiers use -DPEER_AMPERE=ON on an sm_89 or sm_120 build")
+endif()
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/engine_flags.cmake)
 
 # The application manifest, for every program that names a file path in its command line. Windows decodes argv and
