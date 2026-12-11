@@ -137,7 +137,8 @@ runs:
         # an Arm64 runner builds for its own architecture; the x64 runner crosses with its x64 tools
         arch: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
 
-    - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
+    - if: runner.os == 'Linux'
+      uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
       with:
         # One key a job. The action saves under <key>-<timestamp> and restores the newest cache whose name starts with
         # <key>-, so a build starts from the last saved build's objects whatever has changed since. The key ends in
